@@ -24,6 +24,7 @@ from reportlab.platypus import Image as RLImage
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table
 
 from model_loader import load_model, predict
+from weather_module import render_weather_dashboard
 
 try:
     from sklearn.ensemble import RandomForestRegressor
@@ -1844,19 +1845,6 @@ def inject_custom_theme(settings, token_pack):
     )
 
 
-def fetch_live_weather():
-    try:
-        url = "https://api.open-meteo.com/v1/forecast?latitude=23.23&longitude=87.07&current_weather=true"
-        weather = requests.get(url, timeout=10).json()["current_weather"]
-        return {
-            "temperature": weather.get("temperature"),
-            "windspeed": weather.get("windspeed"),
-            "code": weather.get("weathercode"),
-        }
-    except Exception:
-        return None
-
-
 def render_metric_cards(items):
     card_html = "".join(
         f'<div class="rg-mini-card">'
@@ -1876,7 +1864,6 @@ if "result" not in st.session_state:
 if "screen" not in st.session_state:
     st.session_state.screen = "splash"
 
-weather_data = fetch_live_weather()
 if "ui_settings" not in st.session_state:
     st.session_state.ui_settings = default_ui_settings()
 if "ui_draft" not in st.session_state:
@@ -2023,9 +2010,7 @@ token_pack = get_theme_tokens(
 inject_custom_theme(st.session_state.ui_settings, token_pack)
 
 with header_left:
-    weather_label = t("badge_weather_offline")
-    if weather_data and weather_data.get("temperature") is not None:
-        weather_label = t("live_weather", temperature=weather_data["temperature"])
+    weather_label = "AgroWeather Intelligence"
     st.html(
         textwrap.dedent(
             f"""
@@ -2050,6 +2035,8 @@ with header_left:
         )
     )
 
+render_weather_dashboard()
+
 st.markdown(f'<div class="rg-floating-credit">{t("floating_credit")}</div>', unsafe_allow_html=True)
 
 if model_dl is None:
@@ -2062,13 +2049,6 @@ if not SKLEARN_AVAILABLE or yield_model is None:
 main_col, side_col = st.columns([1.4, 0.8], gap="large")
 
 with side_col:
-    if weather_data:
-        weather_items = [
-            {"label": t("temperature_label"), "value": f"{weather_data['temperature']} C"},
-            {"label": t("wind_label"), "value": f"{weather_data['windspeed']} km/h" if weather_data.get("windspeed") is not None else "N/A"},
-            {"label": t("mode_label"), "value": st.session_state.ui_settings["theme_mode"]},
-        ]
-        render_metric_cards(weather_items)
     st.html(
         textwrap.dedent(
             f"""
