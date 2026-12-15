@@ -24,14 +24,51 @@ WEATHER_CODES = {
 }
 
 
+def request_json_with_retry(url, params, timeout=15, attempts=3):
+    """Retry temporary rate limits and server errors without hammering the API."""
+    import time
+
+    last_response = None
+    for attempt in range(attempts):
+        response = requests.get(
+            url,
+            params=params,
+            timeout=timeout,
+            headers={"User-Agent": "RiceGenixAI/1.0 (weather forecast client)"},
+        )
+        last_response = response
+        if response.status_code != 429 and response.status_code < 500:
+            response.raise_for_status()
+            return response.json()
+
+        if attempt < attempts - 1:
+            retry_after = response.headers.get("Retry-After")
+            try:
+                wait_seconds = float(retry_after) if retry_after else (2 ** (attempt + 1))
+            except ValueError:
+                wait_seconds = 2 ** (attempt + 1)
+            # Keep a single app request bounded; do not repeatedly hit a busy API.
+            time.sleep(min(wait_seconds, 8))
+
+    if last_response is not None:
+        if last_response.status_code == 429:
+            raise requests.HTTPError(
+                "Weather service is temporarily rate-limiting requests (HTTP 429). "
+                "Please wait a few minutes and try again; successful forecasts are cached for 30 minutes.",
+                response=last_response,
+            )
+        last_response.raise_for_status()
+    raise requests.RequestException("Weather service did not respond.")
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
 def geocode_location(query):
-    response = requests.get(
+    data = request_json_with_retry(
         GEOCODING_URL,
-        params={"name": query, "count": 1, "language": "en", "format": "json"},
+        {"name": query, "count": 1, "language": "en", "format": "json"},
         timeout=12,
     )
-    response.raise_for_status()
-    results = response.json().get("results") or []
+    results = data.get("results") or []
     if not results:
         return None
     item = results[0]
@@ -42,6 +79,7 @@ def geocode_location(query):
     return {"latitude": item["latitude"], "longitude": item["longitude"], "label": label}
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
 def get_forecast(latitude, longitude):
     params = {
         "latitude": latitude,
@@ -54,9 +92,7 @@ def get_forecast(latitude, longitude):
         "forecast_days": 7,
         "timezone": "auto",
     }
-    response = requests.get(FORECAST_URL, params=params, timeout=15)
-    response.raise_for_status()
-    data = response.json()
+    data = request_json_with_retry(FORECAST_URL, params, timeout=15, attempts=3)
     if not data.get("daily") or not data["daily"].get("time"):
         raise ValueError("The weather service returned no daily forecast.")
     return data
@@ -185,6 +221,16 @@ def render_weather_dashboard():
     )
     try:
         forecast = get_forecast(selected["latitude"], selected["longitude"])
+    except requests.HTTPError as exc:
+        if getattr(exc.response, "status_code", None) == 429 or "rate-limiting" in str(exc).lower():
+            st.warning(
+                "The weather provider is temporarily busy (HTTP 429). "
+                "Please wait a few minutes and try again. Once a forecast loads, "
+                "RiceGenixAI keeps it cached for 30 minutes to reduce repeat requests."
+            )
+        else:
+            st.error(f"Weather data could not be loaded: {exc}")
+        return
     except (requests.RequestException, ValueError, KeyError) as exc:
         st.error(f"Weather data could not be loaded: {exc}")
         return
