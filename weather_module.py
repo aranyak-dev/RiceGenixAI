@@ -249,14 +249,20 @@ def render_weather_dashboard():
     try:
         forecast = get_forecast(selected["latitude"], selected["longitude"])
     except requests.HTTPError as exc:
-        if getattr(exc.response, "status_code", None) == 429 or "rate-limiting" in str(exc).lower():
+        if isinstance(exc, WeatherRateLimitError):
+            wait_minutes = max(1, (exc.wait_seconds + 59) // 60)
             st.warning(
-                "The weather provider is temporarily busy (HTTP 429). "
-                "Please wait a few minutes and try again. Once a forecast loads, "
-                "RiceGenixAI keeps it cached for 30 minutes to reduce repeat requests."
+                f"Weather requests are paused temporarily to respect the provider's rate limit. "
+                f"Please try again in about {wait_minutes} minute(s). "
+                "RiceGenixAI shares this cooldown across active sessions and caches successful forecasts for 30 minutes."
+            )
+        elif getattr(exc.response, "status_code", None) == 429:
+            st.warning(
+                "The weather provider is temporarily rate-limiting requests (HTTP 429). "
+                "Please wait a few minutes before trying again. Successful forecasts are cached for 30 minutes."
             )
         else:
-            st.error(f"Weather data could not be loaded: {exc}")
+            st.error("The weather service returned an HTTP error. Please try again shortly.")
         return
     except (requests.RequestException, ValueError, KeyError) as exc:
         st.error(f"Weather data could not be loaded: {exc}")
