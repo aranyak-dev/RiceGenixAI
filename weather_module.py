@@ -24,11 +24,32 @@ WEATHER_CODES = {
 }
 
 
-def request_json_with_retry(url, params, timeout=15, attempts=3):
-    """Retry temporary rate limits and server errors without hammering the API."""
-    import time
+@st.cache_resource
+def _weather_api_state():
+    """Shared process-wide circuit breaker for provider rate limits."""
+    return {"blocked_until": 0.0}
 
-    last_response = None
+
+class WeatherRateLimitError(requests.HTTPError):
+    def __init__(self, wait_seconds, response=None):
+        self.wait_seconds = max(1, int(wait_seconds))
+        super().__init__(
+            f"Weather provider rate limit is active. Try again in about {self.wait_seconds} seconds.",
+            response=response,
+        )
+
+
+def request_json_with_retry(url, params, timeout=15, attempts=2):
+    """Use a shared cooldown for HTTP 429; retry only transient 5xx failures."""
+    import time
+    from email.utils import parsedate_to_datetime
+    from datetime import timezone
+
+    state = _weather_api_state()
+    now = time.time()
+    if now < state["blocked_until"]:
+        raise WeatherRateLimitError(state["blocked_until"] - now)
+
     for attempt in range(attempts):
         response = requests.get(
             url,
@@ -36,28 +57,34 @@ def request_json_with_retry(url, params, timeout=15, attempts=3):
             timeout=timeout,
             headers={"User-Agent": "RiceGenixAI/1.0 (weather forecast client)"},
         )
-        last_response = response
-        if response.status_code != 429 and response.status_code < 500:
+
+        if response.status_code == 429:
+            retry_after = response.headers.get("Retry-After")
+            wait_seconds = 300
+            if retry_after:
+                try:
+                    wait_seconds = max(60, min(1800, int(float(retry_after))))
+                except (TypeError, ValueError):
+                    try:
+                        retry_time = parsedate_to_datetime(retry_after)
+                        if retry_time.tzinfo is None:
+                            retry_time = retry_time.replace(tzinfo=timezone.utc)
+                        wait_seconds = max(60, min(1800, int((retry_time.timestamp()) - time.time())))
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+            state["blocked_until"] = time.time() + wait_seconds
+            raise WeatherRateLimitError(wait_seconds, response=response)
+
+        if response.status_code < 500:
             response.raise_for_status()
             return response.json()
 
         if attempt < attempts - 1:
-            retry_after = response.headers.get("Retry-After")
-            try:
-                wait_seconds = float(retry_after) if retry_after else (2 ** (attempt + 1))
-            except ValueError:
-                wait_seconds = 2 ** (attempt + 1)
-            # Keep a single app request bounded; do not repeatedly hit a busy API.
-            time.sleep(min(wait_seconds, 8))
+            time.sleep(2 ** (attempt + 1))
 
-    if last_response is not None:
-        if last_response.status_code == 429:
-            raise requests.HTTPError(
-                "Weather service is temporarily rate-limiting requests (HTTP 429). "
-                "Please wait a few minutes and try again; successful forecasts are cached for 30 minutes.",
-                response=last_response,
-            )
-        last_response.raise_for_status()
+        if attempt == attempts - 1:
+            response.raise_for_status()
+
     raise requests.RequestException("Weather service did not respond.")
 
 
